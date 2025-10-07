@@ -1,0 +1,1285 @@
+<script type="text/javascript">
+        var gk_isXlsx = false;
+        var gk_xlsxFileLookup = {};
+        var gk_fileData = {};
+        function filledCell(cell) {
+          return cell !== '' && cell != null;
+        }
+        function loadFileData(filename) {
+        if (gk_isXlsx && gk_xlsxFileLookup[filename]) {
+            try {
+                var workbook = XLSX.read(gk_fileData[filename], { type: 'base64' });
+                var firstSheetName = workbook.SheetNames[0];
+                var worksheet = workbook.Sheets[firstSheetName];
+
+                // Convert sheet to JSON to filter blank rows
+                var jsonData = XLSX.utils.sheet_to_json(worksheet, { header: 1, blankrows: false, defval: '' });
+                // Filter out blank rows (rows where all cells are empty, null, or undefined)
+                var filteredData = jsonData.filter(row => row.some(filledCell));
+
+                // Heuristic to find the header row by ignoring rows with fewer filled cells than the next row
+                var headerRowIndex = filteredData.findIndex((row, index) =>
+                  row.filter(filledCell).length >= filteredData[index + 1]?.filter(filledCell).length
+                );
+                // Fallback
+                if (headerRowIndex === -1 || headerRowIndex > 25) {
+                  headerRowIndex = 0;
+                }
+
+                // Convert filtered JSON back to CSV
+                var csv = XLSX.utils.aoa_to_sheet(filteredData.slice(headerRowIndex)); // Create a new sheet from filtered array of arrays
+                csv = XLSX.utils.sheet_to_csv(csv, { header: 1 });
+                return csv;
+            } catch (e) {
+                console.error(e);
+                return "";
+            }
+        }
+        return gk_fileData[filename] || "";
+        }
+        </script><!DOCTYPE html>
+<html>
+<head>
+  <title>Spaceship Dodge and Shoot with Freesound API</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.4.2/p5.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.4.2/addons/p5.sound.min.js"></script>
+  <style>
+    body { margin: 0; display: flex; justify-content: center; align-items: center; height: 100vh; background: #000; }
+    canvas { display: block; width: 100vw; height: 100vh; }
+    #restartButton { 
+      position: absolute; 
+      display: none; 
+      padding: 0.5vw 1vw; 
+      font-size: 1.5vw; 
+      background: #ff4444; 
+      color: white; 
+      border: none; 
+      cursor: pointer; 
+      border-radius: 0.25vw; 
+    }
+    #restartButton:hover { background: #cc0000; }
+    #winMessage { 
+      position: absolute; 
+      display: none; 
+      font-size: 3vw; 
+      color: #00ff00; 
+      font-family: Arial, sans-serif; 
+      text-align: center; 
+      background: rgba(0, 0, 0, 0.7); 
+      padding: 1vw; 
+      border-radius: 0.5vw; 
+    }
+  </style>
+</head>
+<body>
+  <button id="restartButton" onclick="restartGame()">Restart</button>
+  <div id="winMessage">You Won!</div>
+  <script>
+    // API key de Freesound
+    const FREESOUND_API_KEY = 'VMNaIB8gNzb9tEsNQyahSBZFvVcOuevuXosjFezW';
+
+    let ship;
+    let stars = [];
+    let projectiles = [];
+    let orbs = [];
+    let bosses = [];
+    let meteorites = [];
+    let particles = [];
+    let lives = 3;
+    let round = 1;
+    let gamePaused = false;
+    let powerUpActive = false;
+    let powerUpTimer = 0;
+    let lastOrbSpawn = 0;
+    let bossSpawned = false;
+    let currentBossType = 0;
+    let lastDashTime = 0;
+    let dashEffectTimer = 0;
+    let lastShotTime = 0;
+    let invulnerable = false;
+    let invulnerableTimer = 0;
+    let scaleX, scaleY;
+    const refWidth = 400;
+    const refHeight = 600;
+    const orbSpawnInterval = 10000;
+    const powerUpDuration = 5000;
+    const bossSpawnTime = 30000;
+    const dashCooldown = 1000;
+    const dashEffectDuration = 200;
+    const shootInterval = 200;
+    const speedScaleFactor = 1.1;
+    const invulnerableDuration = 2000;
+
+    // Sonidos
+    let shootSound, dashSound, waveSound, hitSound, bossDefeatSound, rayChargeSound, rayActiveSound;
+
+    // Helper function to safely play sounds
+    function safePlay(sound) {
+      if (sound) {
+        // Check if sound is a p5.SoundFile and not playing, or an oscillator
+        if (typeof sound.isPlaying === 'function' && !sound.isPlaying()) {
+          sound.play();
+        } else if (typeof sound.isPlaying !== 'function') {
+          sound.play();
+        }
+      }
+    }
+
+    function preload() {
+      // Función para cargar sonidos desde Freesound
+      function loadFreesoundSound(query, callback) {
+        fetch(`https://freesound.org/apiv2/search/text/?query=${encodeURIComponent(query)}&token=${FREESOUND_API_KEY}&fields=previews`)
+          .then(response => response.json())
+          .then(data => {
+            if (data.results && data.results.length > 0) {
+              const soundUrl = data.results[0].previews['preview-hq-mp3'];
+              loadSound(soundUrl, (sound) => {
+                console.log(`Loaded ${query} from Freesound`);
+                callback(sound);
+              }, () => {
+                console.log(`Failed to load ${query} from Freesound`);
+                callback(createDefaultSound(query));
+              });
+            } else {
+              console.log(`No results for ${query} on Freesound`);
+              callback(createDefaultSound(query));
+            }
+          })
+          .catch(err => {
+            console.log(`Error loading ${query} from Freesound: ${err}`);
+            callback(createDefaultSound(query));
+          });
+      }
+
+      // Crear tono de respaldo con p5.oscillator
+      function createDefaultSound(type) {
+        let osc = new p5.Oscillator('sine');
+        osc.start();
+        osc.amp(0);
+        let duration, freq;
+        switch (type) {
+          case 'laser shoot':
+            duration = 0.1; freq = 440; break;
+          case 'whoosh dash':
+            duration = 0.2; freq = 220; break;
+          case 'electric spark':
+            duration = 0.3; freq = 880; break;
+          case 'explosion hit':
+            duration = 0.4; freq = 110; break;
+          case 'boom boss defeat':
+            duration = 0.6; freq = 100; break;
+          case 'charge hum':
+            duration = 0.8; freq = 200; break;
+          case 'laser beam':
+            duration = 0.5; freq = 330; break;
+          default:
+            duration = 0.2; freq = 440;
+        }
+        osc.freq(freq);
+        return { play: () => { osc.amp(0.2, 0.01); setTimeout(() => osc.amp(0, 0.1), duration * 1000); } };
+      }
+
+      // Cargar sonidos
+      loadFreesoundSound('laser shoot', (sound) => { shootSound = sound; });
+      loadFreesoundSound('whoosh dash', (sound) => { dashSound = sound; });
+      loadFreesoundSound('electric spark', (sound) => { waveSound = sound; });
+      loadFreesoundSound('explosion hit', (sound) => { hitSound = sound; });
+      loadFreesoundSound('boom boss defeat', (sound) => { bossDefeatSound = sound; });
+      loadFreesoundSound('charge hum', (sound) => { rayChargeSound = sound; });
+      loadFreesoundSound('laser beam', (sound) => { rayActiveSound = sound; });
+    }
+
+    function setup() {
+      createCanvas(windowWidth, windowHeight);
+      scaleX = windowWidth / refWidth;
+      scaleY = windowHeight / refHeight;
+      ship = new Ship();
+      for (let i = 0; i < 5; i++) {
+        stars.push(new Star());
+      }
+      for (let i = 0; i < 100; i++) {
+        particles.push(new BackgroundStar());
+      }
+      let restartButton = select('#restartButton');
+      restartButton.position(windowWidth / 2 - 50 * scaleX, windowHeight / 2);
+      let winMessage = select('#winMessage');
+      winMessage.position(windowWidth / 2 - 100 * scaleX, windowHeight / 2 - 50 * scaleY);
+      lastOrbSpawn = millis();
+    }
+
+    function windowResized() {
+      resizeCanvas(windowWidth, windowHeight);
+      scaleX = windowWidth / refWidth;
+      scaleY = windowHeight / refHeight;
+      let restartButton = select('#restartButton');
+      restartButton.position(windowWidth / 2 - 50 * scaleX, windowHeight / 2);
+      let winMessage = select('#winMessage');
+      winMessage.position(windowWidth / 2 - 100 * scaleX, windowHeight / 2 - 50 * scaleY);
+    }
+
+    function draw() {
+      if (gamePaused) return;
+      background(0);
+
+      // Draw starry background
+      for (let particle of particles) {
+        if (particle instanceof BackgroundStar) {
+          particle.show();
+          particle.update();
+        }
+      }
+
+      // Draw lives
+      for (let i = 0; i < lives; i++) {
+        fill(0, 255, 0);
+        let x = (20 + i * 20) * scaleX;
+        let y = 20 * scaleY;
+        let size = 10 * scaleX;
+        triangle(x, y - size, x - size, y + size, x + size, y + size);
+      }
+
+      // Draw round number
+      fill(255);
+      textSize(20 * scaleX);
+      textAlign(RIGHT, TOP);
+      textFont('Arial');
+      text(`Round: ${round}`, windowWidth - 10 * scaleX, 10 * scaleY);
+
+      // Handle invulnerability timer
+      if (invulnerable && millis() - invulnerableTimer > invulnerableDuration) {
+        invulnerable = false;
+      }
+
+      // Handle wave timer
+      if (ship.isWaving && millis() - ship.waveStart > 500) {
+        ship.isWaving = false;
+      }
+
+      ship.slow = false;
+      for (let boss of bosses) {
+        if (boss instanceof RayBoss && boss.isCharging) {
+          ship.slow = true;
+          safePlay(rayChargeSound);
+        }
+        if (boss instanceof RayBoss && boss.isActive && !boss.wasActive) {
+          boss.wasActive = true;
+          safePlay(rayActiveSound);
+        } else if (boss instanceof RayBoss && !boss.isActive) {
+          boss.wasActive = false;
+        }
+      }
+      ship.show();
+      ship.move();
+
+      // Auto-fire with 'Z'
+      if (keyIsDown(90) && millis() - lastShotTime > shootInterval) {
+        if (powerUpActive) {
+          projectiles.push(new Projectile(ship.x - 10 * scaleX, ship.y));
+          projectiles.push(new Projectile(ship.x, ship.y));
+          projectiles.push(new Projectile(ship.x + 10 * scaleX, ship.y));
+        } else {
+          projectiles.push(new Projectile(ship.x, ship.y));
+        }
+        safePlay(shootSound);
+        lastShotTime = millis();
+      }
+
+      // Spawn boss after 30 seconds
+      if (!bossSpawned && millis() > bossSpawnTime) {
+        spawnNextBoss();
+        bossSpawned = true;
+      }
+
+      // Spawn blue orb
+      if (millis() - lastOrbSpawn > orbSpawnInterval) {
+        orbs.push(new Orb());
+        lastOrbSpawn = millis();
+      }
+
+      // Handle power-up timer
+      if (powerUpActive && millis() - powerUpTimer > powerUpDuration) {
+        powerUpActive = false;
+      }
+
+      // Handle dash effect timer
+      if (millis() - dashEffectTimer > dashEffectDuration) {
+        ship.isDashing = false;
+      }
+
+      // Update and show stars
+      for (let i = stars.length - 1; i >= 0; i--) {
+        stars[i].show();
+        stars[i].update();
+        if (!invulnerable && ship.hits(stars[i])) {
+          lives--;
+          invulnerable = true;
+          invulnerableTimer = millis();
+          ship.x = windowWidth / 2;
+          ship.y = windowHeight - 50 * scaleY;
+          safePlay(hitSound);
+          if (lives <= 0) {
+            gamePaused = true;
+            select('#restartButton').style('display', 'block');
+            noLoop();
+          }
+        }
+      }
+
+      // Update and show projectiles
+      for (let i = projectiles.length - 1; i >= 0; i--) {
+        projectiles[i].show();
+        projectiles[i].update();
+        if (projectiles[i].offscreen()) {
+          projectiles.splice(i, 1);
+          continue;
+        }
+        for (let j = stars.length - 1; j >= 0; j--) {
+          if (projectiles[i] && projectiles[i].hits(stars[j])) {
+            for (let k = 0; k < 5; k++) {
+              particles.push(new ExplosionParticle(stars[j].x, stars[j].y, 2));
+            }
+            safePlay(hitSound);
+            stars.splice(j, 1);
+            projectiles.splice(i, 1);
+            stars.push(new Star());
+            break;
+          }
+        }
+        for (let j = bosses.length - 1; j >= 0; j--) {
+          if (projectiles[i] && projectiles[i].hits(bosses[j])) {
+            bosses[j].health -= 10;
+            for (let k = 0; k < 3; k++) {
+              particles.push(new ExplosionParticle(projectiles[i].x, projectiles[i].y, 1));
+            }
+            safePlay(hitSound);
+            projectiles.splice(i, 1);
+            if (bosses[j].health <= 0) {
+              for (let k = 0; k < 20; k++) {
+                particles.push(new ExplosionParticle(bosses[j].x, bosses[j].y, 5));
+              }
+              safePlay(bossDefeatSound);
+              lives++;
+              if (bosses[j] instanceof SplittingBoss && bosses[j].canSplit) {
+                bosses.push(new SplittingBoss(bosses[j].x - 30 * scaleX, bosses[j].y, 90, false));
+                bosses.push(new SplittingBoss(bosses[j].x + 30 * scaleX, bosses[j].y, 90, false));
+              }
+              bosses.splice(j, 1);
+              if (bosses.length === 0) {
+                currentBossType = (currentBossType + 1) % 5;
+                round++;
+                spawnNextBoss();
+                select('#winMessage').style('display', 'block');
+                setTimeout(() => select('#winMessage').style('display', 'none'), 2000);
+              }
+            }
+            break;
+          }
+        }
+      }
+
+      // Update and show orbs
+      for (let i = orbs.length - 1; i >= 0; i--) {
+        orbs[i].show();
+        orbs[i].update();
+        if (orbs[i].offscreen()) {
+          orbs.splice(i, 1);
+          continue;
+        }
+        if (ship.hits(orbs[i])) {
+          orbs.splice(i, 1);
+          powerUpActive = true;
+          powerUpTimer = millis();
+        }
+      }
+
+      // Update and show bosses
+      for (let i = bosses.length - 1; i >= 0; i--) {
+        bosses[i].show();
+        bosses[i].update();
+        if (!invulnerable && ship.hits(bosses[i])) {
+          lives--;
+          invulnerable = true;
+          invulnerableTimer = millis();
+          ship.x = windowWidth / 2;
+          ship.y = windowHeight - 50 * scaleY;
+          safePlay(hitSound);
+          if (lives <= 0) {
+            gamePaused = true;
+            select('#restartButton').style('display', 'block');
+            noLoop();
+          }
+        }
+      }
+
+      // Update and show meteorites
+      for (let i = meteorites.length - 1; i >= 0; i--) {
+        meteorites[i].show();
+        meteorites[i].update();
+        if (meteorites[i].offscreen()) {
+          meteorites.splice(i, 1);
+          continue;
+        }
+        if (!invulnerable && ship.hits(meteorites[i])) {
+          lives--;
+          invulnerable = true;
+          invulnerableTimer = millis();
+          ship.x = windowWidth / 2;
+          ship.y = windowHeight - 50 * scaleY;
+          safePlay(hitSound);
+          if (lives <= 0) {
+            gamePaused = true;
+            select('#restartButton').style('display', 'block');
+            noLoop();
+          }
+        }
+        if (meteorites[i].isReflected) {
+          for (let j = bosses.length - 1; j >= 0; j--) {
+            if (meteorites[i].hits(bosses[j])) {
+              bosses[j].health -= 10;
+              for (let k = 0; k < 3; k++) {
+                particles.push(new ExplosionParticle(meteorites[i].x, meteorites[i].y, 1));
+              }
+              safePlay(hitSound);
+              meteorites.splice(i, 1);
+              if (bosses[j].health <= 0) {
+                for (let k = 0; k < 20; k++) {
+                  particles.push(new ExplosionParticle(bosses[j].x, bosses[j].y, 5));
+                }
+                safePlay(bossDefeatSound);
+                lives++;
+                if (bosses[j] instanceof SplittingBoss && bosses[j].canSplit) {
+                  bosses.push(new SplittingBoss(bosses[j].x - 30 * scaleX, bosses[j].y, 90, false));
+                  bosses.push(new SplittingBoss(bosses[j].x + 30 * scaleX, bosses[j].y, 90, false));
+                }
+                bosses.splice(j, 1);
+                if (bosses.length === 0) {
+                  currentBossType = (currentBossType + 1) % 5;
+                  round++;
+                  spawnNextBoss();
+                  select('#winMessage').style('display', 'block');
+                  setTimeout(() => select('#winMessage').style('display', 'none'), 2000);
+                }
+              }
+              break;
+            }
+          }
+        }
+      }
+
+      // Update and show particles
+      for (let i = particles.length - 1; i >= 0; i--) {
+        if (!(particles[i] instanceof BackgroundStar)) {
+          particles[i].show();
+          particles[i].update();
+          if (particles[i].isDone()) {
+            particles.splice(i, 1);
+          }
+        }
+      }
+    }
+
+    function spawnNextBoss() {
+      if (currentBossType === 0) {
+        bosses.push(new StandardBoss());
+      } else if (currentBossType === 1) {
+        bosses.push(new BouncingBoss());
+      } else if (currentBossType === 2) {
+        bosses.push(new SplittingBoss());
+      } else if (currentBossType === 3) {
+        bosses.push(new RayBoss());
+      } else {
+        bosses.push(new MegaMeteoriteBoss());
+      }
+    }
+
+    function keyPressed() {
+      if (key === 'x' || key === 'X') {
+        if (millis() - lastDashTime > dashCooldown) {
+          if (keyIsDown(LEFT_ARROW) || keyIsDown(RIGHT_ARROW)) {
+            ship.dash();
+            lastDashTime = millis();
+            dashEffectTimer = millis();
+            safePlay(dashSound);
+            for (let i = meteorites.length - 1; i >= 0; i--) {
+              if (ship.dashHits(meteorites[i])) {
+                for (let k = 0; k < 5; k++) {
+                  particles.push(new ExplosionParticle(meteorites[i].x, meteorites[i].y, 2));
+                }
+                safePlay(hitSound);
+                meteorites.splice(i, 1);
+              }
+            }
+            for (let i = stars.length - 1; i >= 0; i--) {
+              if (ship.dashHits(stars[i])) {
+                for (let k = 0; k < 5; k++) {
+                  particles.push(new ExplosionParticle(stars[i].x, stars[i].y, 2));
+                }
+                safePlay(hitSound);
+                stars.splice(i, 1);
+                stars.push(new Star());
+              }
+            }
+          }
+        }
+      }
+      if (key === 'c' || key === 'C') {
+        ship.wave();
+        safePlay(waveSound);
+        for (let i = meteorites.length - 1; i >= 0; i--) {
+          if (ship.waveHits(meteorites[i])) {
+            if (!meteorites[i].isReflected) {
+              meteorites[i].speed = -meteorites[i].speed;
+              meteorites[i].isReflected = true;
+            } else {
+              for (let k = 0; k < 5; k++) {
+                particles.push(new ExplosionParticle(meteorites[i].x, meteorites[i].y, 2));
+              }
+              safePlay(hitSound);
+              meteorites.splice(i, 1);
+            }
+          }
+        }
+        for (let i = stars.length - 1; i >= 0; i--) {
+          if (ship.waveHits(stars[i])) {
+            for (let k = 0; k < 5; k++) {
+              particles.push(new ExplosionParticle(stars[i].x, stars[i].y, 2));
+            }
+            safePlay(hitSound);
+            stars.splice(i, 1);
+            stars.push(new Star());
+          }
+        }
+      }
+      if (keyCode === 32 && gamePaused) {
+        restartGame();
+      }
+    }
+
+    function restartGame() {
+      stars = [];
+      projectiles = [];
+      orbs = [];
+      meteorites = [];
+      bosses = [];
+      particles = [];
+      ship = new Ship();
+      for (let i = 0; i < 5; i++) {
+        stars.push(new Star());
+      }
+      for (let i = 0; i < 100; i++) {
+        particles.push(new BackgroundStar());
+      }
+      lives = 3;
+      round = 1;
+      invulnerable = false;
+      gamePaused = false;
+      powerUpActive = false;
+      bossSpawned = false;
+      currentBossType = 0;
+      lastOrbSpawn = millis();
+      lastDashTime = 0;
+      dashEffectTimer = 0;
+      lastShotTime = 0;
+      select('#restartButton').style('display', 'none');
+      select('#winMessage').style('display', 'none');
+      loop();
+    }
+
+    class Ship {
+      constructor() {
+        this.x = windowWidth / 2;
+        this.y = windowHeight - 50 * scaleY;
+        this.size = 10 * scaleX;
+        this.isDashing = false;
+        this.isWaving = false;
+        this.waveStart = 0;
+        this.slow = false;
+      }
+
+      show() {
+        if (this.isDashing) {
+          fill(255);
+          for (let i = 0; i < 3; i++) {
+            particles.push(new DashParticle(this.x, this.y));
+          }
+        } else if (invulnerable) {
+          if (floor(millis() / 100) % 2 === 0) {
+            fill(0, 255, 0, 255);
+          } else {
+            fill(0, 255, 0, 50);
+          }
+        } else {
+          fill(0, 255, 0);
+        }
+        triangle(this.x, this.y - this.size, this.x - this.size, this.y + this.size, this.x + this.size, this.y + this.size);
+        fill(255, 255, 255, 100);
+        ellipse(this.x, this.y - this.size * 0.5, this.size * 0.5);
+        noFill();
+        stroke(0, 255, 0, 50);
+        strokeWeight(2 * scaleX);
+        triangle(this.x, this.y - this.size * 1.2, this.x - this.size * 1.2, this.y + this.size * 1.2, this.x + this.size * 1.2, this.y + this.size * 1.2);
+        noStroke();
+        if (this.isWaving) {
+          let alpha = 100 + 100 * sin(millis() * 0.01);
+          noFill();
+          stroke(0, 255, 255, alpha);
+          strokeWeight(3 * scaleX);
+          ellipse(this.x, this.y, 100 * scaleX);
+          noStroke();
+          for (let i = 0; i < 5; i++) {
+            particles.push(new SparkParticle(this.x, this.y));
+          }
+        }
+      }
+
+      move() {
+        let speed = this.slow ? 2 * scaleX : 5 * scaleX;
+        if (keyIsDown(LEFT_ARROW)) this.x -= speed;
+        if (keyIsDown(RIGHT_ARROW)) this.x += speed;
+        this.x = constrain(this.x, this.size, windowWidth - this.size);
+      }
+
+      dash() {
+        let dashDistance = 50 * scaleX;
+        this.isDashing = true;
+        if (keyIsDown(LEFT_ARROW)) {
+          this.x -= dashDistance;
+        } else if (keyIsDown(RIGHT_ARROW)) {
+          this.x += dashDistance;
+        }
+        this.x = constrain(this.x, this.size, windowWidth - this.size);
+      }
+
+      wave() {
+        this.isWaving = true;
+        this.waveStart = millis();
+      }
+
+      hits(obj) {
+        let d = dist(this.x, this.y, obj.x, obj.y);
+        return d < this.size + obj.size;
+      }
+
+      dashHits(obj) {
+        if (!this.isDashing) return false;
+        let dx = abs(this.x - obj.x);
+        let dy = abs(this.y - obj.y);
+        return dx < 50 * scaleX && dy < 50 * scaleY;
+      }
+
+      waveHits(obj) {
+        if (!this.isWaving) return false;
+        let d = dist(this.x, this.y, obj.x, obj.y);
+        return d < 50 * scaleX + obj.size;
+      }
+    }
+
+    class Star {
+      constructor() {
+        this.x = random(windowWidth);
+        this.y = random(-100 * scaleY, 0);
+        this.size = random(10, 20) * scaleX;
+        this.speed = random(2, 5) * scaleY * Math.pow(speedScaleFactor, round - 1);
+      }
+
+      show() {
+        fill(255, 255, 0);
+        noStroke();
+        ellipse(this.x, this.y, this.size * 2);
+        noFill();
+        stroke(255, 255, 0, 50);
+        strokeWeight(2 * scaleX);
+        ellipse(this.x, this.y, this.size * 2.5);
+        noStroke();
+      }
+
+      update() {
+        this.y += this.speed;
+        if (this.y > windowHeight) {
+          this.y = random(-100 * scaleY, 0);
+          this.x = random(windowWidth);
+          this.speed = random(2, 5) * scaleY * Math.pow(speedScaleFactor, round - 1);
+        }
+      }
+    }
+
+    class Projectile {
+      constructor(x, y) {
+        this.x = x;
+        this.y = y;
+        this.size = 5 * scaleX;
+        this.speed = -12 * scaleY;
+      }
+
+      show() {
+        fill(255, 0, 0);
+        ellipse(this.x, this.y, this.size * 2);
+      }
+
+      update() {
+        this.y += this.speed;
+      }
+
+      offscreen() {
+        return this.y < 0;
+      }
+
+      hits(obj) {
+        let d = dist(this.x, this.y, obj.x, obj.y);
+        return d < this.size + obj.size;
+      }
+    }
+
+    class Orb {
+      constructor() {
+        this.x = random(windowWidth);
+        this.y = random(-100 * scaleY, 0);
+        this.size = 15 * scaleX;
+        this.speed = random(1, 3) * scaleY;
+      }
+
+      show() {
+        fill(0, 0, 255);
+        ellipse(this.x, this.y, this.size * 2);
+        noFill();
+        stroke(0, 0, 255, 50);
+        strokeWeight(2 * scaleX);
+        ellipse(this.x, this.y, this.size * 2.5);
+        noStroke();
+      }
+
+      update() {
+        this.y += this.speed;
+        if (this.y > windowHeight) {
+          this.y = random(-100 * scaleY, 0);
+          this.x = random(windowWidth);
+        }
+      }
+
+      offscreen() {
+        return this.y > windowHeight;
+      }
+    }
+
+    class StandardBoss {
+      constructor() {
+        this.x = windowWidth / 2;
+        this.y = 100 * scaleY;
+        this.size = 40 * scaleX;
+        this.health = 300;
+        this.speed = 2 * scaleX * Math.pow(speedScaleFactor, round - 1);
+        this.direction = 1;
+        this.lastMeteorite = 0;
+        this.meteoriteInterval = 750 / Math.pow(speedScaleFactor, round - 1);
+      }
+
+      show() {
+        fill(255);
+        ellipse(this.x, this.y, this.size * 2);
+        noFill();
+        stroke(255, 255, 255, 50);
+        strokeWeight(3 * scaleX);
+        ellipse(this.x, this.y, this.size * 2.2);
+        noStroke();
+        fill(255);
+        rect(this.x - 52 * scaleX, this.y - this.size - 22 * scaleY, 104 * scaleX, 14 * scaleY);
+        fill(255, 0, 0);
+        rect(this.x - 50 * scaleX, this.y - this.size - 20 * scaleY, 100 * scaleX, 10 * scaleY);
+        fill(0, 255, 0);
+        rect(this.x - 50 * scaleX, this.y - this.size - 20 * scaleY, this.health / 3 * scaleX, 10 * scaleY);
+      }
+
+      update() {
+        this.x += this.speed * this.direction;
+        if (this.x < this.size || this.x > windowWidth - this.size) {
+          this.direction *= -1;
+        }
+        if (millis() - this.lastMeteorite > this.meteoriteInterval) {
+          meteorites.push(new Meteorite(this.x - 40 * scaleX, this.y));
+          meteorites.push(new Meteorite(this.x - 20 * scaleX, this.y));
+          meteorites.push(new Meteorite(this.x, this.y));
+          meteorites.push(new Meteorite(this.x + 20 * scaleX, this.y));
+          meteorites.push(new Meteorite(this.x + 40 * scaleX, this.y));
+          this.lastMeteorite = millis();
+        }
+      }
+
+      hits(obj) {
+        let d = dist(this.x, this.y, obj.x, obj.y);
+        return d < this.size + obj.size;
+      }
+    }
+
+    class BouncingBoss {
+      constructor() {
+        this.x = windowWidth / 2;
+        this.y = 100 * scaleY;
+        this.size = 30 * scaleX;
+        this.health = 360;
+        this.speedX = random(-5, 5) * scaleX * Math.pow(speedScaleFactor, round - 1);
+        this.speedY = random(-3, 3) * scaleY * Math.pow(speedScaleFactor, round - 1);
+        this.lastMeteorite = 0;
+        this.meteoriteInterval = 1000 / Math.pow(speedScaleFactor, round - 1);
+      }
+
+      show() {
+        fill(200, 200, 255);
+        beginShape();
+        for (let i = 0; i < 12; i++) {
+          let angle = TWO_PI / 12 * i;
+          let r = i % 2 === 0 ? this.size * 1.2 : this.size * 0.8;
+          vertex(this.x + cos(angle) * r, this.y + sin(angle) * r);
+        }
+        endShape(CLOSE);
+        noFill();
+        stroke(200, 200, 255, 50);
+        strokeWeight(3 * scaleX);
+        ellipse(this.x, this.y, this.size * 2.2);
+        noStroke();
+        fill(255);
+        rect(this.x - 42 * scaleX, this.y - this.size - 22 * scaleY, 84 * scaleX, 14 * scaleY);
+        fill(255, 0, 0);
+        rect(this.x - 40 * scaleX, this.y - this.size - 20 * scaleY, 80 * scaleX, 10 * scaleY);
+        fill(0, 255, 0);
+        rect(this.x - 40 * scaleX, this.y - this.size - 20 * scaleY, this.health / 4.5 * scaleX, 10 * scaleY);
+      }
+
+      update() {
+        this.x += this.speedX;
+        this.y += this.speedY;
+        if (this.x < this.size || this.x > windowWidth - this.size) {
+          this.speedX *= -1;
+        }
+        if (this.y < this.size || this.y > 200 * scaleY) {
+          this.speedY *= -1;
+        }
+        if (millis() - this.lastMeteorite > this.meteoriteInterval) {
+          meteorites.push(new Meteorite(this.x - 20 * scaleX, this.y));
+          meteorites.push(new Meteorite(this.x, this.y));
+          meteorites.push(new Meteorite(this.x + 20 * scaleX, this.y));
+          this.lastMeteorite = millis();
+        }
+      }
+
+      hits(obj) {
+        let d = dist(this.x, this.y, obj.x, obj.y);
+        return d < this.size + obj.size;
+      }
+    }
+
+    class SplittingBoss {
+      constructor(x = windowWidth / 2, y = 100 * scaleY, health = 360, canSplit = true) {
+        this.x = x;
+        this.y = y;
+        this.size = canSplit ? 40 * scaleX : 25 * scaleX;
+        this.health = health;
+        this.speed = 1.5 * scaleX * Math.pow(speedScaleFactor, round - 1);
+        this.direction = random([-1, 1]);
+        this.canSplit = canSplit;
+        this.lastMeteorite = 0;
+        this.meteoriteInterval = 1000 / Math.pow(speedScaleFactor, round - 1);
+      }
+
+      show() {
+        fill(255, 200, 200);
+        beginShape();
+        for (let i = 0; i < 6; i++) {
+          let angle = TWO_PI / 6 * i;
+          vertex(this.x + cos(angle) * this.size, this.y + sin(angle) * this.size);
+        }
+        endShape(CLOSE);
+        noFill();
+        stroke(255, 200, 200, 50);
+        strokeWeight(3 * scaleX);
+        ellipse(this.x, this.y, this.size * 2.2);
+        noStroke();
+        fill(255);
+        rect(this.x - 52 * scaleX, this.y - this.size - 22 * scaleY, 104 * scaleX, 14 * scaleY);
+        fill(255, 0, 0);
+        rect(this.x - 50 * scaleX, this.y - this.size - 20 * scaleY, 100 * scaleX, 10 * scaleY);
+        fill(0, 255, 0);
+        rect(this.x - 50 * scaleX, this.y - this.size - 20 * scaleY, this.health / 3.6 * scaleX, 10 * scaleY);
+      }
+
+      update() {
+        this.x += this.speed * this.direction;
+        if (this.x < this.size || this.x > windowWidth - this.size) {
+          this.direction *= -1;
+        }
+        if (millis() - this.lastMeteorite > this.meteoriteInterval) {
+          meteorites.push(new Meteorite(this.x - 30 * scaleX, this.y));
+          meteorites.push(new Meteorite(this.x - 10 * scaleX, this.y));
+          meteorites.push(new Meteorite(this.x + 10 * scaleX, this.y));
+          meteorites.push(new Meteorite(this.x + 30 * scaleX, this.y));
+          this.lastMeteorite = millis();
+        }
+      }
+
+      hits(obj) {
+        let d = dist(this.x, this.y, obj.x, obj.y);
+        return d < this.size + obj.size;
+      }
+    }
+
+    class RayBoss {
+      constructor() {
+        this.x = windowWidth / 2;
+        this.y = 100 * scaleY;
+        this.size = 35 * scaleX;
+        this.health = 360;
+        this.speed = 1.5 * scaleX * Math.pow(speedScaleFactor, round - 1);
+        this.direction = 1;
+        this.lastMeteorite = 0;
+        this.meteoriteInterval = 1500 / Math.pow(speedScaleFactor, round - 1);
+        this.lastRayTime = 0;
+        this.rayInterval = 5000 / Math.pow(speedScaleFactor, round - 1);
+        this.isCharging = false;
+        this.isActive = false;
+        this.wasActive = false;
+        this.chargingStart = 0;
+        this.activeStart = 0;
+        this.chargingDuration = 1000;
+        this.activeDuration = 500;
+        this.rayX = 0;
+        this.rayWidth = 80 * scaleX;
+      }
+
+      show() {
+        fill(148, 0, 211);
+        beginShape();
+        vertex(this.x, this.y - this.size);
+        vertex(this.x + this.size, this.y);
+        vertex(this.x, this.y + this.size);
+        vertex(this.x - this.size, this.y);
+        endShape(CLOSE);
+        noFill();
+        stroke(148, 0, 211, 50);
+        strokeWeight(3 * scaleX);
+        ellipse(this.x, this.y, this.size * 2.2);
+        noStroke();
+        if (this.isCharging || this.isActive) {
+          if (this.isCharging) {
+            fill(255, 255, 0, 100);
+          } else {
+            fill(255, 0, 0, 200);
+          }
+          rect(this.rayX - this.rayWidth / 2, 0, this.rayWidth, windowHeight);
+        }
+        fill(255);
+        rect(this.x - 52 * scaleX, this.y - this.size - 22 * scaleY, 104 * scaleX, 14 * scaleY);
+        fill(255, 0, 0);
+        rect(this.x - 50 * scaleX, this.y - this.size - 20 * scaleY, 100 * scaleX, 10 * scaleY);
+        fill(0, 255, 0);
+        rect(this.x - 50 * scaleX, this.y - this.size - 20 * scaleY, this.health / 3.6 * scaleX, 10 * scaleY);
+      }
+
+      update() {
+        this.x += this.speed * this.direction;
+        if (this.x < this.size || this.x > windowWidth - this.size) {
+          this.direction *= -1;
+        }
+        if (millis() - this.lastMeteorite > this.meteoriteInterval) {
+          meteorites.push(new Meteorite(this.x, this.y));
+          this.lastMeteorite = millis();
+        }
+        if (millis() - this.lastRayTime > this.rayInterval && !this.isCharging && !this.isActive) {
+          this.isCharging = true;
+          this.chargingStart = millis();
+          this.rayX = ship.x;
+          this.lastRayTime = millis();
+        }
+        if (this.isCharging && millis() - this.chargingStart > this.chargingDuration) {
+          this.isCharging = false;
+          this.isActive = true;
+          this.activeStart = millis();
+        }
+        if (this.isActive) {
+          if (!invulnerable && ship.x > this.rayX - this.rayWidth / 2 && ship.x < this.rayX + this.rayWidth / 2) {
+            lives--;
+            invulnerable = true;
+            invulnerableTimer = millis();
+            ship.x = windowWidth / 2;
+            ship.y = windowHeight - 50 * scaleY;
+            safePlay(hitSound);
+            if (lives <= 0) {
+              gamePaused = true;
+              select('#restartButton').style('display', 'block');
+              noLoop();
+            }
+          }
+          if (millis() - this.activeStart > this.activeDuration) {
+            this.isActive = false;
+          }
+        }
+      }
+
+      hits(obj) {
+        let d = dist(this.x, this.y, obj.x, obj.y);
+        return d < this.size + obj.size;
+      }
+    }
+
+    class MegaMeteoriteBoss {
+      constructor() {
+        this.x = windowWidth / 2;
+        this.y = -60 * scaleX;
+        this.size = 60 * scaleX;
+        this.health = 400;
+        this.speed = 2 * scaleX * Math.pow(speedScaleFactor, round - 1);
+        this.direction = 1;
+        this.lastMeteorite = 0;
+        this.meteoriteInterval = 1500 / Math.pow(speedScaleFactor, round - 1);
+        this.lastDashTime = 0;
+        this.dashInterval = 5000 / Math.pow(speedScaleFactor, round - 1);
+        this.isCharging = false;
+        this.isDashing = false;
+        this.isReturning = false;
+        this.chargingStart = 0;
+        this.dashStart = 0;
+        this.returnStart = 0;
+        this.chargingDuration = 1000;
+        this.dashDuration = 500;
+        this.returnDuration = 1000;
+        this.targetX = 0;
+        this.targetY = 0;
+        this.dashSpeed = 10 * scaleY * Math.pow(speedScaleFactor, round - 1);
+        this.startY = 100 * scaleY;
+      }
+
+      show() {
+        if (this.isCharging) {
+          fill(255, 255, 0, 100);
+        } else if (this.isDashing) {
+          fill(100, 100, 100, 200);
+        } else {
+          fill(100, 100, 100);
+        }
+        ellipse(this.x, this.y, this.size * 2);
+        fill(50, 50, 50);
+        ellipse(this.x - this.size * 0.3, this.y - this.size * 0.3, this.size * 0.4);
+        ellipse(this.x + this.size * 0.4, this.y + this.size * 0.2, this.size * 0.3);
+        noFill();
+        stroke(100, 100, 100, 50);
+        strokeWeight(3 * scaleX);
+        ellipse(this.x, this.y, this.size * 2.2);
+        noStroke();
+        fill(255);
+        rect(this.x - 52 * scaleX, this.y - this.size - 22 * scaleY, 104 * scaleX, 14 * scaleY);
+        fill(255, 0, 0);
+        rect(this.x - 50 * scaleX, this.y - this.size - 20 * scaleY, 100 * scaleX, 10 * scaleY);
+        fill(0, 255, 0);
+        rect(this.x - 50 * scaleX, this.y - this.size - 20 * scaleY, this.health / 4 * scaleX, 10 * scaleY);
+      }
+
+      update() {
+        if (this.y < this.startY && !this.isCharging && !this.isDashing && !this.isReturning) {
+          this.y += 5 * scaleY;
+          if (this.y > this.startY) this.y = this.startY;
+        } else if (!this.isCharging && !this.isDashing && !this.isReturning) {
+          this.x += this.speed * this.direction;
+          if (this.x < this.size || this.x > windowWidth - this.size) {
+            this.direction *= -1;
+          }
+        }
+        if (millis() - this.lastMeteorite > this.meteoriteInterval) {
+          meteorites.push(new Meteorite(this.x, this.y));
+          this.lastMeteorite = millis();
+        }
+        if (millis() - this.lastDashTime > this.dashInterval && !this.isCharging && !this.isDashing && !this.isReturning) {
+          this.isCharging = true;
+          this.chargingStart = millis();
+          this.targetX = ship.x;
+          this.targetY = ship.y;
+          this.lastDashTime = millis();
+        }
+        if (this.isCharging && millis() - this.chargingStart > this.chargingDuration) {
+          this.isCharging = false;
+          this.isDashing = true;
+          this.dashStart = millis();
+          let dx = this.targetX - this.x;
+          let dy = this.targetY - this.y;
+          let dist = Math.sqrt(dx * dx + dy * dy);
+          if (dist > 0) {
+            this.speedX = (dx / dist) * this.dashSpeed;
+            this.speedY = (dy / dist) * this.dashSpeed;
+          } else {
+            this.speedX = 0;
+            this.speedY = this.dashSpeed;
+          }
+        }
+        if (this.isDashing) {
+          this.x += this.speedX;
+          this.y += this.speedY;
+          this.x = constrain(this.x, this.size, windowWidth - this.size);
+          this.y = constrain(this.y, this.size, windowHeight - this.size);
+          if (millis() - this.dashStart > this.dashDuration) {
+            this.isDashing = false;
+            this.isReturning = true;
+            this.returnStart = millis();
+            this.speedX = 0;
+            this.speedY = 0;
+          }
+        }
+        if (this.isReturning) {
+          let targetX = windowWidth / 2;
+          let targetY = this.startY;
+          let dx = targetX - this.x;
+          let dy = targetY - this.y;
+          let dist = Math.sqrt(dx * dx + dy * dy);
+          let returnSpeed = 5 * scaleY;
+          if (dist > returnSpeed) {
+            this.x += (dx / dist) * returnSpeed;
+            this.y += (dy / dist) * returnSpeed;
+          } else {
+            this.x = targetX;
+            this.y = targetY;
+            this.isReturning = false;
+          }
+        }
+      }
+
+      hits(obj) {
+        let d = dist(this.x, this.y, obj.x, obj.y);
+        return d < this.size + obj.size;
+      }
+    }
+
+    class Meteorite {
+      constructor(x, y) {
+        this.x = x;
+        this.y = y;
+        this.size = 10 * scaleX;
+        this.speed = random(5, 8) * scaleY * Math.pow(speedScaleFactor, round - 1);
+        this.isReflected = false;
+      }
+
+      show() {
+        fill(this.isReflected ? 255 : 150);
+        ellipse(this.x, this.y, this.size * 2);
+        noFill();
+        stroke(this.isReflected ? [255, 255, 255, 50] : [150, 150, 150, 50]);
+        strokeWeight(2 * scaleX);
+        ellipse(this.x, this.y, this.size * 2.5);
+        noStroke();
+      }
+
+      update() {
+        this.y += this.speed;
+      }
+
+      offscreen() {
+        return this.y > windowHeight || this.y < 0;
+      }
+
+      hits(obj) {
+        let d = dist(this.x, this.y, obj.x, obj.y);
+        return d < this.size + obj.size;
+      }
+    }
+
+    class BackgroundStar {
+      constructor() {
+        this.x = random(windowWidth);
+        this.y = random(windowHeight);
+        this.size = random(1, 3) * scaleX;
+        this.speed = random(0.5, 2) * scaleY;
+      }
+
+      show() {
+        fill(255, 255, 255, 150);
+        noStroke();
+        ellipse(this.x, this.y, this.size);
+      }
+
+      update() {
+        this.y += this.speed;
+        if (this.y > windowHeight) {
+          this.y = 0;
+          this.x = random(windowWidth);
+        }
+      }
+    }
+
+    class DashParticle {
+      constructor(x, y) {
+        this.x = x;
+        this.y = y;
+        this.vx = random(-2, 2) * scaleX;
+        this.vy = random(1, 3) * scaleY;
+        this.size = random(2, 4) * scaleX;
+        this.lifespan = 30;
+      }
+
+      show() {
+        fill(255, 255, 255, this.lifespan * 8);
+        noStroke();
+        ellipse(this.x, this.y, this.size);
+      }
+
+      update() {
+        this.x += this.vx;
+        this.y += this.vy;
+        this.lifespan--;
+      }
+
+      isDone() {
+        return this.lifespan <= 0;
+      }
+    }
+
+    class ExplosionParticle {
+      constructor(x, y, maxSize) {
+        this.x = x;
+        this.y = y;
+        this.vx = random(-3, 3) * scaleX;
+        this.vy = random(-3, 3) * scaleY;
+        this.size = random(1, maxSize) * scaleX;
+        this.lifespan = 20;
+      }
+
+      show() {
+        fill(255, 165, 0, this.lifespan * 12);
+        noStroke();
+        ellipse(this.x, this.y, this.size);
+      }
+
+      update() {
+        this.x += this.vx;
+        this.y += this.vy;
+        this.lifespan--;
+      }
+
+      isDone() {
+        return this.lifespan <= 0;
+      }
+    }
+
+    class SparkParticle {
+      constructor(x, y) {
+        this.x = x;
+        this.y = y;
+        this.vx = random(-3, 3) * scaleX;
+        this.vy = random(-3, 3) * scaleY;
+        this.size = random(1, 3) * scaleX;
+        this.lifespan = 15;
+      }
+
+      show() {
+        fill(255, 255, 255, this.lifespan * 15);
+        noStroke();
+        ellipse(this.x, this.y, this.size);
+      }
+
+      update() {
+        this.x += this.vx;
+        this.y += this.vy;
+        this.lifespan--;
+      }
+
+      isDone() {
+        return this.lifespan <= 0;
+      }
+    }
+  </script>
+</body>
+</html>
